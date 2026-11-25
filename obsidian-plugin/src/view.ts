@@ -1,13 +1,27 @@
+import { access } from "fs/promises";
 import { basename, extname } from "path";
 import { ItemView, Notice, WorkspaceLeaf, setIcon } from "obsidian";
 import media from "../../media_extensions.json";
-import { ApiError, readHistory, type Job, type ServiceState } from "./api";
-import type MeetingTranscriberPlugin from "./main";
+import { ApiError, readHistory, type Job, type ServiceState, type TranscriberApi } from "./api";
+
+interface TaskViewHost {
+	readonly api: Pick<TranscriberApi, "state" | "cancel">;
+	readonly transcriptDir: string;
+	chooseFiles(): Promise<void>;
+	copyOrganizeCommand(jobId: string, path: string): Promise<boolean>;
+	droppedPaths(files: FileList): string[];
+	isCopied(jobId: string): boolean;
+	openPath(path: string): void;
+	openTranscript(path: string): Promise<void>;
+	queuePaths(paths: string[]): Promise<void>;
+	retryJob(jobId: string): Promise<unknown>;
+}
 
 export const VIEW_TYPE = "meeting-transcriber-tasks";
 const POLL_MS = 2000;
 const IDLE_POLL_MS = 15000;
-const LEAVE_MS = 160;
+const LEAVE_MS = 200;
+const EASE_OUT = "cubic-bezier(0.23, 1, 0.32, 1)";
 
 const VIDEO = new Set(media.video);
 const FINISHED = new Set<Job["status"]>(["completed", "failed", "cancelled"]);
@@ -17,6 +31,20 @@ function when(iso: string): string {
 	const date = new Date(iso);
 	const pad = (n: number) => String(n).padStart(2, "0");
 	return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+/** Completed jobs whose transcript is gone from disk; organizing moves it away, so they need nothing more. */
+async function organized(jobs: Job[]): Promise<Set<string>> {
+	const gone = await Promise.all(jobs.map(async job => {
+		if (job.status !== "completed" || !job.output_path) return null;
+		try {
+			await access(job.output_path);
+			return null;
+		} catch {
+			return job.job_id;
+		}
+	}));
+	return new Set(gone.filter((id): id is string => id !== null));
 }
 
 function icon(parent: HTMLElement, name: string, cls: string): HTMLElement {
@@ -51,7 +79,7 @@ export class TaskView extends ItemView {
 	private opened = false;
 	private refreshAgain = false;
 
-	constructor(leaf: WorkspaceLeaf, private readonly plugin: MeetingTranscriberPlugin) {
+	constructor(leaf: WorkspaceLeaf, private readonly plugin: TaskViewHost) {
 		super(leaf);
 		const visible = () => {
 			this.stopPolling();
@@ -84,7 +112,6 @@ export class TaskView extends ItemView {
 		const root = this.contentEl;
 		root.empty();
 		root.addClass("mt-view");
-		root.style.setProperty("--mt-leave", `${LEAVE_MS}ms`);
 		this.drawToolbar(root.createDiv({ cls: "mt-toolbar" }));
 		for (const name of ["problem", "active", "history"]) {
 			this.sections[name] = root.createDiv({ cls: `mt-section mt-${name}` });
@@ -136,12 +163,16 @@ export class TaskView extends ItemView {
 		let state: ServiceState | null = null;
 		let problem = "";
 		let jobs: Job[] = [];
+		let done = new Set<string>();
 		try {
-			state = await this.plugin.api.state();
-			jobs = state.recent;
-		} catch (error) {
-			if (!(error instanceof ApiError && error.kind === "connection")) problem = (error as Error).message;
-			jobs = await readHistory();
+			try {
+				state = await this.plugin.api.state();
+				jobs = state.recent;
+			} catch (error) {
+				if (!(error instanceof ApiError && error.kind === "connection")) problem = (error as Error).message;
+				jobs = await readHistory();
+			}
+			done = await organized(jobs);
 		} finally {
 			this.refreshing = false;
 		}
@@ -157,7 +188,7 @@ export class TaskView extends ItemView {
 		});
 		const activeId = state?.active?.job_id;
 		const queued = state ? jobs.filter(job => job.status === "queued" && job.job_id !== activeId) : [];
-		const history = jobs.filter(job => FINISHED.has(job.status) && job.job_id !== activeId && !this.plugin.isCopied(job.job_id));
+		const history = jobs.filter(job => FINISHED.has(job.status) && job.job_id !== activeId && !this.plugin.isCopied(job.job_id) && !done.has(job.job_id));
 		this.drawActive(state?.active ?? null, queued, state?.steps ?? []);
 		this.draw("history", JSON.stringify(history), el => this.drawHistory(el, history));
 		this.primed = true;
@@ -177,18 +208,28 @@ export class TaskView extends ItemView {
 		return parent.createDiv({ cls: `${cls}${fresh ? " mt-enter" : ""}` });
 	}
 
+	/** The row leaves only after its action succeeds; an action reports failure by throwing or returning false. */
 	private async act(action: () => Promise<unknown>, item?: HTMLElement) {
-		if (item) {
-			item.addClass("mt-leave");
-			await new Promise(resolve => window.setTimeout(resolve, LEAVE_MS));
-		}
+		let ok = false;
 		try {
-			await action();
+			ok = (await action()) !== false;
 		} catch (error) {
-			item?.removeClass("mt-leave");
 			new Notice(`转录服务：${(error as Error).message}`);
 		}
+		if (ok && item) await this.leave(item);
 		await this.refresh();
+	}
+
+	/** Fades the row and closes its gap, so the rows below slide up instead of jumping. */
+	private async leave(item: HTMLElement) {
+		item.addClass("mt-leave");
+		if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) { item.hide(); return; }
+		const height = `${item.offsetHeight}px`;
+		await item.animate([
+			{ height, minHeight: height, opacity: 1 },
+			{ opacity: 0, offset: 0.5 },
+			{ height: "0px", minHeight: "0px", opacity: 0 },
+		], { duration: LEAVE_MS, easing: EASE_OUT, fill: "forwards" }).finished;
 	}
 
 	private drawToolbar(el: HTMLElement) {
@@ -228,9 +269,8 @@ export class TaskView extends ItemView {
 		}
 		for (const q of queued) {
 			const row = this.item(el, q.job_id, "mt-row");
-			icon(row, "clock", "mt-glyph");
 			row.createDiv({ cls: "mt-name", text: basename(q.source_path), attr: { title: q.source_path } });
-			row.createSpan({ cls: "mt-time", text: "排队中" });
+			row.createDiv({ cls: "mt-trail" }).createSpan({ cls: "mt-time", text: "排队中" });
 		}
 	}
 
@@ -257,21 +297,22 @@ export class TaskView extends ItemView {
 		}
 		for (const job of jobs) {
 			const row = this.item(el, job.job_id, `mt-row is-${job.status}`);
-			icon(row, job.status === "completed" ? "check" : job.status === "failed" ? "alert-circle" : "x", "mt-glyph");
-			const name = basename(job.source_path);
+			const name = basename(job.source_path, extname(job.source_path));
 			if (job.status === "completed" && job.output_path) {
 				const link = row.createEl("a", { cls: "mt-name is-link", text: name, attr: { href: "#", "aria-label": `打开原稿：${job.output_path}` } });
 				link.onclick = event => { event.preventDefault(); void this.plugin.openTranscript(job.output_path); };
 			} else {
 				row.createDiv({ cls: "mt-name", text: name, attr: { title: job.source_path } });
 			}
-			row.createSpan({ cls: "mt-time", text: job.status === "cancelled" ? "已取消" : when(job.finished_at || job.created_at) });
+			// The action takes the time's place on hover, so both end at the same right edge.
+			const trail = row.createDiv({ cls: "mt-trail" });
+			trail.createSpan({ cls: "mt-time", text: job.status === "cancelled" ? "已取消" : when(job.finished_at || job.created_at) });
 			if (job.status === "completed" && job.output_path) {
-				iconButton(row, "copy", "复制整理命令").onclick = () =>
-					this.act(async () => { await this.plugin.copyOrganizeCommand(job.job_id, job.output_path); }, row);
+				iconButton(trail, "copy", "复制整理命令").onclick = () =>
+					this.act(() => this.plugin.copyOrganizeCommand(job.job_id, job.output_path), row);
 			} else if (job.retryable) {
-				iconButton(row, "rotate-ccw", "重试").onclick = () =>
-					this.act(() => this.plugin.withService(() => this.plugin.api.retry(job.job_id)), row);
+				iconButton(trail, "rotate-ccw", "重试").onclick = () =>
+					this.act(() => this.plugin.retryJob(job.job_id), row);
 			}
 			if (job.status === "failed") {
 				const reason = job.error || job.message;

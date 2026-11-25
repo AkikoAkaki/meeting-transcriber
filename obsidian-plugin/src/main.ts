@@ -13,6 +13,17 @@ interface Settings {
 	copied: string[];
 }
 
+interface ElectronRemote {
+	app: { getPath(name: "downloads"): string };
+	dialog: {
+		showOpenDialog(options: {
+			defaultPath: string;
+			properties: string[];
+			filters: { name: string; extensions: string[] }[];
+		}): Promise<{ canceled: boolean; filePaths: string[] }>;
+	};
+}
+
 const DEFAULTS: Settings = {
 	startScript: "I:\\Projects\\meeting-transcriber\\start.bat",
 	copied: [],
@@ -160,6 +171,10 @@ export default class MeetingTranscriberPlugin extends Plugin {
 		return this.starting;
 	}
 
+	retryJob(jobId: string) {
+		return this.withService(() => this.api.retry(jobId));
+	}
+
 	async queuePaths(paths: string[]) {
 		if (!paths.length) return;
 		try {
@@ -172,16 +187,15 @@ export default class MeetingTranscriberPlugin extends Plugin {
 		await this.refreshViews();
 	}
 
-	chooseFiles() {
-		const input = document.body.createEl("input", { type: "file", attr: { multiple: "", accept: EXTENSIONS.join(",") } });
-		input.hide();
-		input.onchange = () => {
-			const paths = Array.from(input.files ?? [], diskPath).filter(Boolean);
-			input.remove();
-			void this.queuePaths(paths);
-		};
-		input.oncancel = () => input.remove();
-		input.click();
+	/** Uses Electron's dialog because a file input cannot choose its starting folder; recordings land in Downloads. */
+	async chooseFiles() {
+		const { remote } = require("electron") as { remote: ElectronRemote };
+		const { canceled, filePaths } = await remote.dialog.showOpenDialog({
+			defaultPath: remote.app.getPath("downloads"),
+			properties: ["openFile", "multiSelections"],
+			filters: [{ name: "音视频", extensions: [...MEDIA] }],
+		});
+		if (!canceled) await this.queuePaths(filePaths);
 	}
 
 	/** Media files among those dropped onto the panel. */
