@@ -11,7 +11,7 @@ from pipeline.audio import SAMPLE_RATE, SharedAudio
 from pipeline.errors import TranscriptionError, is_out_of_memory
 from pipeline.models import Resident
 from pipeline.reporting import Reporter, log
-from pipeline.transcript import format_time
+from pipeline.typography import format_time
 
 
 _VAD_MIN_SILENCE_MS = 2000

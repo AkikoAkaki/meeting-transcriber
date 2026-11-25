@@ -5,18 +5,12 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Callable
 
-from pipeline.typography import join_display_text
+from pipeline.typography import format_time, join_display_text
 
 
 UNKNOWN_SPEAKER = "[unknown]"
 MAX_GAP_SECONDS = 2.0
 _MAX_FLICKER_SECONDS = 1.0
-
-
-def format_time(seconds: float) -> str:
-    h, rem = divmod(int(seconds), 3600)
-    m, s = divmod(rem, 60)
-    return f"{h:02d}:{m:02d}:{s:02d}"
 
 
 def _speaker_for_interval(start: float, end: float, speaker_turns: list[dict], turn_idx: int):

@@ -79,3 +79,9 @@ def join_display_text(current: str, addition: str) -> str:
     if _needs_space_between(current[-1], addition[0], left_is_closing, right_is_opening):
         return current + " " + addition
     return current + addition
+
+
+def format_time(seconds: float) -> str:
+    h, rem = divmod(int(seconds), 3600)
+    m, s = divmod(rem, 60)
+    return f"{h:02d}:{m:02d}:{s:02d}"
