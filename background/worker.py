@@ -36,9 +36,10 @@ class WorkerController:
         self.on_event = on_event
         self._queue: deque[str] = deque()
         self._lock = threading.Lock()
+        self._available = threading.Condition(self._lock)
         self._proc: subprocess.Popen | None = None
         self._active: str | None = None
-        self._stop = threading.Event()
+        self._stopping = False
         self._job = None
         self._thread: threading.Thread | None = None
         self._idle_since = time.monotonic()
@@ -64,12 +65,15 @@ class WorkerController:
             return time.monotonic() - self._idle_since
 
     def enqueue(self, job_id: str) -> None:
-        with self._lock:
+        with self._available:
             self._queue.append(job_id)
+            self._available.notify()
         self._emit(job_id, "queued", {"message": "Queued"})
 
     def stop(self) -> None:
-        self._stop.set()
+        with self._available:
+            self._stopping = True
+            self._available.notify()
         job_id = self._request_cancel("Cancellation requested on exit")
         if self._thread and self._thread is not threading.current_thread():
             self._thread.join(timeout=5)
@@ -116,13 +120,18 @@ class WorkerController:
         terminate_process_tree(proc)
 
     def _run_loop(self) -> None:
-        while not self._stop.is_set():
-            with self._lock:
+        while True:
+            with self._available:
+                until_retirement = None if self._proc is None else max(
+                    0.0, self._idle_since + config.IDLE_EXIT_SECONDS - time.monotonic()
+                )
+                self._available.wait_for(lambda: self._stopping or self._queue, timeout=until_retirement)
+                if self._stopping:
+                    return
                 job_id = self._queue.popleft() if self._queue else None
                 self._active = job_id
             if not job_id:
                 self._retire_idle_worker()
-                self._stop.wait(0.5)
                 continue
             try:
                 self._run_job(job_id)
