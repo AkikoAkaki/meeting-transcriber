@@ -16,10 +16,10 @@ from background.activity_log import ActivityLog
 from background.jobs import RETRYABLE, CacheCleanup, JobStore, job_options, public_job
 from background.worker import WorkerController
 from paths import SourceChangedError, is_media_file, source_identity
-from protocol import JobOptions
+from protocol import JobOptions, STEP_LABELS
 
 
-RECENT_JOBS = 20
+_RECENT_JOBS = 20
 # Events after which the published history no longer matches the job store.
 _JOB_CHANGES = frozenset({"service_started", "queued", "started", "cancel_requested", "completed", "failed", "cancelled"})
 
@@ -88,8 +88,15 @@ class BackgroundService:
     def get_job(self, job_id: str) -> dict | None:
         return self.store.get(job_id)
 
-    def recent_jobs(self, limit: int) -> list[dict]:
-        return self.store.recent(limit)
+    def _recent_snapshot(self) -> list[dict]:
+        return [public_job(row) for row in self.store.recent(_RECENT_JOBS)]
+
+    def snapshot(self) -> dict:
+        return {
+            "active": public_job(self.active_job()),
+            "recent": self._recent_snapshot(),
+            "steps": STEP_LABELS,
+        }
 
     def set_token(self, token: str) -> None:
         self.token_store.set(token)
@@ -109,6 +116,6 @@ class BackgroundService:
     def _publish_history(self) -> None:
         with self._history_lock:
             try:
-                appdata.publish_history([public_job(row) for row in self.store.recent(RECENT_JOBS)])
+                appdata.publish_history(self._recent_snapshot())
             except OSError as exc:
                 self._log.write("log", {"message": f"Could not publish task history: {exc}"})

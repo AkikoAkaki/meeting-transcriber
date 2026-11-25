@@ -17,17 +17,18 @@ from pathlib import Path
 import appdata
 import config
 
-TRAY_START_TIMEOUT_SECONDS = 60
+_LOCAL = config.LOCAL_SERVICE
 # A system proxy must not see requests to the tray; Windows proxy bypass rules skip only dotless hosts.
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def _post(paths: list[str]) -> dict:
+    url = f"http://{_LOCAL['address']}:{config.API_PORT}{_LOCAL['routes']['jobs']}"
     request = urllib.request.Request(
-        f"http://127.0.0.1:{config.API_PORT}/api/jobs", data=json.dumps({"paths": paths}).encode("utf-8"),
+        url, data=json.dumps({"paths": paths}).encode("utf-8"),
         headers={"Authorization": f"Bearer {appdata.load_api_secret()}", "Content-Type": "application/json"},
         method="POST")
-    with _OPENER.open(request, timeout=10) as response:
+    with _OPENER.open(request, timeout=_LOCAL["requestTimeoutSeconds"]) as response:
         return json.loads(response.read())
 
 
@@ -46,7 +47,7 @@ def main(argv: list[str]) -> int:
     if not paths:
         return 0
     started = False
-    deadline = time.monotonic() + TRAY_START_TIMEOUT_SECONDS
+    deadline = time.monotonic() + _LOCAL["startTimeoutSeconds"]
     while True:
         try:
             _post(paths)
@@ -56,7 +57,12 @@ def main(argv: list[str]) -> int:
             if exc.code != 401:
                 _alert(f"Could not queue {Path(paths[0]).name}: {exc.read().decode('utf-8', 'replace')}")
                 return 1
-        except (urllib.error.URLError, ConnectionError, TimeoutError):
+        except (urllib.error.URLError, ConnectionError, TimeoutError) as exc:
+            reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+            if not isinstance(reason, ConnectionRefusedError):
+                _alert(f"Could not confirm that {Path(paths[0]).name} was queued: {reason}. "
+                       "Check the task panel before trying again.")
+                return 1
             if not started:
                 _start_tray()
                 started = True

@@ -3,7 +3,7 @@ import { access } from "fs/promises";
 import { dirname, join } from "path";
 import { FileSystemAdapter, Notice, Plugin, PluginSettingTab, Setting, TAbstractFile, TFile } from "obsidian";
 import media from "../../media_extensions.json";
-import { APP_DATA_DIR, ApiError, TranscriberApi } from "./api";
+import { APP_DATA_DIR, TranscriberApi } from "./api";
 import { TaskView, VIEW_TYPE } from "./view";
 
 interface Settings {
@@ -29,7 +29,6 @@ const DEFAULTS: Settings = {
 	copied: [],
 };
 const COPIED_LIMIT = 200;
-const START_TIMEOUT_MS = 60000;
 const EXTENSIONS = [...media.audio, ...media.video];
 const MEDIA = new Set(EXTENSIONS.map(extension => extension.slice(1)));
 
@@ -55,8 +54,7 @@ function formatSize(bytes: number): string {
 
 export default class MeetingTranscriberPlugin extends Plugin {
 	settings: Settings = { ...DEFAULTS, copied: [] };
-	api = new TranscriberApi();
-	private starting: Promise<boolean> | null = null;
+	readonly api = new TranscriberApi(() => this.launchTray());
 
 	async onload() {
 		const saved = await this.loadData();
@@ -109,7 +107,6 @@ export default class MeetingTranscriberPlugin extends Plugin {
 		}
 	}
 
-	/** Copies the organizing command; the job then leaves the panel. */
 	async copyOrganizeCommand(jobId: string, path: string): Promise<boolean> {
 		try {
 			await access(path);
@@ -138,50 +135,37 @@ export default class MeetingTranscriberPlugin extends Plugin {
 		}
 	}
 
-	/** Runs an API call, starting the tray first when it is not running. */
-	async withService<T>(action: () => Promise<T>): Promise<T> {
-		try {
-			return await action();
-		} catch (error) {
-			if (!(error instanceof ApiError && error.kind === "connection")) throw error;
-		}
-		if (!await this.startService()) throw new Error("转录服务启动超时");
-		return action();
+	panelSnapshot() {
+		return this.api.panelSnapshot();
 	}
 
-	/** Starts the tray and waits until it answers; concurrent callers share one start. */
-	private startService(): Promise<boolean> {
-		this.starting ??= (async () => {
-			new Notice("正在启动转录服务…");
+	async cancelActive() {
+		await this.api.cancel();
+	}
+
+	private async launchTray(): Promise<void> {
+		new Notice("正在启动转录服务…");
+		await new Promise<void>((resolve, reject) => {
 			const child = spawn("cmd.exe", ["/c", this.settings.startScript], { detached: true, stdio: "ignore", windowsHide: true });
-			child.on("error", error => new Notice(`无法启动转录服务：${error.message}`));
-			child.unref();
-			const deadline = Date.now() + START_TIMEOUT_MS;
-			while (Date.now() < deadline) {
-				await new Promise(resolve => window.setTimeout(resolve, 1000));
-				try {
-					await this.api.state();
-					return true;
-				} catch {
-					// Still starting.
-				}
-			}
-			return false;
-		})().finally(() => { this.starting = null; });
-		return this.starting;
+			child.once("error", reject);
+			child.once("spawn", () => {
+				child.unref();
+				resolve();
+			});
+		});
 	}
 
-	retryJob(jobId: string) {
-		return this.withService(() => this.api.retry(jobId));
+	async retryJob(jobId: string): Promise<boolean> {
+		return (await this.api.retry(jobId)).length > 0;
 	}
 
 	async queuePaths(paths: string[]) {
 		if (!paths.length) return;
 		try {
-			const { queued } = await this.withService(() => this.api.queue(paths));
+			const queued = await this.api.queue(paths);
 			new Notice(queued.length ? `已加入转录队列：${queued.length} 个文件` : "这些文件已经在队列里或转录过了");
 		} catch (error) {
-			new Notice(`无法加入转录队列：${(error as Error).message}`);
+			new Notice(`无法加入转录队列：${error instanceof Error ? error.message : String(error)}`);
 		}
 		await this.openPanel();
 		await this.refreshViews();
@@ -215,10 +199,10 @@ export default class MeetingTranscriberPlugin extends Plugin {
 
 	async clearAudioCache() {
 		try {
-			const { deleted_count, reclaimed_bytes } = await this.withService(() => this.api.clearCache());
+			const { deleted_count, reclaimed_bytes } = await this.api.clearCache();
 			new Notice(`已删除 ${deleted_count} 个音频缓存，释放 ${formatSize(reclaimed_bytes)}`);
 		} catch (error) {
-			new Notice(`清理失败：${(error as Error).message}`);
+			new Notice(`清理失败：${error instanceof Error ? error.message : String(error)}`);
 		}
 	}
 }
@@ -249,10 +233,10 @@ class TranscriberSettingTab extends PluginSettingTab {
 			.addButton(button => button.setButtonText("保存").onClick(async () => {
 				if (!token) return;
 				try {
-					await this.plugin.withService(() => this.plugin.api.setToken(token));
+					await this.plugin.api.setToken(token);
 					new Notice("Token 已保存");
 				} catch (error) {
-					new Notice(`保存失败：${(error as Error).message}`);
+					new Notice(`保存失败：${error instanceof Error ? error.message : String(error)}`);
 				}
 			}));
 		new Setting(containerEl)

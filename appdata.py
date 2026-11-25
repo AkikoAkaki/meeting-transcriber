@@ -1,8 +1,7 @@
 """Per-user application data: secrets, published state, and file locations.
 
 Every path derives from ``APP_DATA_DIR`` when it is used, so redirecting that one
-attribute moves all of them. The folder name and the ``api_port``, ``api_token`` and ``history.json``
-file names are also read by obsidian-plugin/src/api.ts.
+attribute moves all of them.
 """
 
 from __future__ import annotations
@@ -12,10 +11,12 @@ import os
 import secrets
 from pathlib import Path
 
+from config import LOCAL_SERVICE
 from paths import write_atomic
 
 
-APP_DATA_DIR = Path(os.environ["LOCALAPPDATA"]) / "SimpleVideoTranscriber"
+APP_DATA_DIR = Path(os.environ["LOCALAPPDATA"]) / LOCAL_SERVICE["dataDirectory"]
+_FILES = LOCAL_SERVICE["files"]
 
 
 def jobs_db() -> Path:
@@ -83,7 +84,7 @@ class TokenStore:
 
 def load_api_secret(create: bool = False) -> str:
     """The secret every local API request must carry; a web page cannot read this file."""
-    path = APP_DATA_DIR / "api_token"
+    path = APP_DATA_DIR / _FILES["token"]
     try:
         value = path.read_text(encoding="utf-8").strip()
     except OSError:
@@ -96,9 +97,9 @@ def load_api_secret(create: bool = False) -> str:
 
 def publish_api_port(port: int) -> None:
     """Tell clients outside this codebase, such as the Obsidian plugin, where the running tray listens."""
-    write_atomic(APP_DATA_DIR / "api_port", str(port))
+    write_atomic(APP_DATA_DIR / _FILES["port"], str(port))
 
 
 def publish_history(jobs: list[dict]) -> None:
     """Recent jobs for the Obsidian plugin to show after the tray has exited."""
-    write_atomic(APP_DATA_DIR / "history.json", json.dumps(jobs, ensure_ascii=False))
+    write_atomic(APP_DATA_DIR / _FILES["history"], json.dumps(jobs, ensure_ascii=False))

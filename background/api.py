@@ -2,8 +2,6 @@
 
 It listens on 127.0.0.1 only, and every request must carry the secret from ``appdata.load_api_secret``.
 A web page can reach localhost, but it cannot read that file, so it cannot queue files.
-
-The job fields come from ``background.jobs.public_job``.
 """
 
 from __future__ import annotations
@@ -17,36 +15,28 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import appdata
 import config
-from background.jobs import public_job
-from background.service import RECENT_JOBS
-from protocol import STEP_LABELS
+from background.service import BackgroundService
 
 _MAX_BODY = 1 << 20
 
 
-def snapshot(service) -> dict:
-    return {
-        "active": public_job(service.active_job()),
-        "recent": [public_job(row) for row in service.recent_jobs(RECENT_JOBS)],
-        "steps": STEP_LABELS,
-    }
-
-
-def _routes(service) -> dict:
+def _routes(service: BackgroundService) -> dict:
+    routes = config.LOCAL_SERVICE["routes"]
+    jobs = re.escape(routes["jobs"])
     def queued(*rows):
         return {"queued": [row["job_id"] for row in rows if row]}
 
     return {
-        ("GET", r"/api/state"): lambda body: snapshot(service),
-        ("POST", r"/api/jobs"): lambda body: queued(*service.add_files(body.get("paths") or [])),
-        ("POST", r"/api/jobs/([\w-]+)/retry"): lambda body, job_id: queued(service.retry_job(job_id)),
-        ("POST", r"/api/cancel"): lambda body: service.cancel_active() or {},
-        ("POST", r"/api/token"): lambda body: service.set_token(str(body.get("token", ""))) or {},
-        ("POST", r"/api/cache/clear"): lambda body: service.clear_audio_cache()._asdict(),
+        ("GET", re.escape(routes["state"])): lambda body: service.snapshot(),
+        ("POST", jobs): lambda body: queued(*service.add_files(body.get("paths") or [])),
+        ("POST", jobs + r"/([\w-]+)/retry"): lambda body, job_id: queued(service.retry_job(job_id)),
+        ("POST", re.escape(routes["cancel"])): lambda body: service.cancel_active() or {},
+        ("POST", re.escape(routes["token"])): lambda body: service.set_token(str(body.get("token", ""))) or {},
+        ("POST", re.escape(routes["clearCache"])): lambda body: service.clear_audio_cache()._asdict(),
     }
 
 
-def _handler(service, secret: str):
+def _handler(service: BackgroundService, secret: str):
     routes = [(method, re.compile(pattern + "$"), action) for (method, pattern), action in _routes(service).items()]
 
     class Handler(BaseHTTPRequestHandler):
@@ -91,8 +81,8 @@ def _handler(service, secret: str):
 
 
 class ApiServer:
-    def __init__(self, service):
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", config.API_PORT),
+    def __init__(self, service: BackgroundService):
+        self.httpd = ThreadingHTTPServer((config.LOCAL_SERVICE["address"], config.API_PORT),
                                          _handler(service, appdata.load_api_secret(create=True)))
         self.httpd.daemon_threads = True
         self._thread = threading.Thread(target=self.httpd.serve_forever, name="local-api", daemon=True)

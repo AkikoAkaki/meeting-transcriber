@@ -42,7 +42,7 @@ def test_api_queues_each_recording_once_and_only_with_the_secret(tmp_path, monke
         assert sorted(Path(job["source_path"]).name for job in state["recent"]) == ["first.m4a", "second.mp4"]
         # The plugin shows this file once the tray has exited.
         history = json.loads((appdata.APP_DATA_DIR / "history.json").read_text(encoding="utf-8"))
-        assert sorted(job["job_id"] for job in history) == sorted(job["job_id"] for job in state["recent"])
+        assert {job["job_id"]: job for job in history} == {job["job_id"]: job for job in state["recent"]}
     finally:
         server.stop()
         svc.stop()

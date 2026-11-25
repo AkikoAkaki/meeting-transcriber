@@ -5,10 +5,8 @@ from pathlib import Path
 # ── Directories ──────────────────────────────────────────────────────────────
 ROOT_DIR = Path(__file__).parent.resolve()
 
-# Transcripts are written here as Markdown files
 TRANSCRIPT_DIR = ROOT_DIR / "transcripts"
 
-# Intermediate files (16k WAV, JSON caches)
 CACHE_DIR = ROOT_DIR / "cache"
 
 # ── Whisper ───────────────────────────────────────────────────────────────────
@@ -39,6 +37,7 @@ DEVICE = "auto"
 # ── Local API ────────────────────────────────────────────────────────────────
 # The Explorer "转录" menu and the Obsidian plugin reach the tray on this 127.0.0.1 port.
 API_PORT = 47321
+LOCAL_SERVICE = json.loads((ROOT_DIR / "local_service.json").read_text(encoding="utf-8"))
 
 # The tray exits once it has had nothing to do for this long, after the worker
 # has already released its models; the Explorer menu and the plugin restart it.

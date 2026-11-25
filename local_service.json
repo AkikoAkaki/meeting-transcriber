@@ -1,0 +1,18 @@
+{
+  "address": "127.0.0.1",
+  "dataDirectory": "SimpleVideoTranscriber",
+  "files": {
+    "port": "api_port",
+    "token": "api_token",
+    "history": "history.json"
+  },
+  "routes": {
+    "state": "/api/state",
+    "jobs": "/api/jobs",
+    "cancel": "/api/cancel",
+    "token": "/api/token",
+    "clearCache": "/api/cache/clear"
+  },
+  "requestTimeoutSeconds": 10,
+  "startTimeoutSeconds": 60
+}

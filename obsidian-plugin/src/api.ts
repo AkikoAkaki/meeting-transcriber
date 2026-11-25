@@ -1,8 +1,9 @@
 import { readFile } from "fs/promises";
 import { request } from "http";
 import { join } from "path";
+import local from "../../local_service.json";
 
-export class ApiError extends Error {
+class ApiError extends Error {
 	constructor(message: string, readonly kind: "connection" | "timeout" | "auth" | "response") {
 		super(message);
 	}
@@ -10,19 +11,22 @@ export class ApiError extends Error {
 
 const JOB_TEXT_FIELDS = ["job_id", "source_path", "message", "output_path", "error", "created_at", "finished_at"] as const;
 
-/** Mirrors the job fields in background/api.py. */
 export type Job = Record<(typeof JOB_TEXT_FIELDS)[number], string> & {
-	status: "queued" | "running" | "cancel_requested" | "completed" | "failed" | "cancelled";
+	status: string;
 	overall_progress: number;
 	step: number;
 	retryable: boolean;
 };
 
-export interface ServiceState {
+interface ServiceState {
 	active: Job | null;
 	recent: Job[];
 	steps: string[];
 }
+
+export type PanelSnapshot =
+	| { kind: "live"; state: ServiceState }
+	| { kind: "offline"; recent: Job[]; problem: string };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -41,48 +45,91 @@ function isState(value: unknown): value is ServiceState {
 		&& Array.isArray(value.steps) && value.steps.every(step => typeof step === "string");
 }
 
-/** The tray's app data folder (appdata.APP_DATA_DIR). */
-export const APP_DATA_DIR = join(process.env.LOCALAPPDATA ?? "", "SimpleVideoTranscriber");
+export const APP_DATA_DIR = join(process.env.LOCALAPPDATA ?? "", local.dataDirectory);
 
-/** A value the tray publishes in its app data folder. */
-async function readPublished(name: string): Promise<string> {
+async function readPublished(name: keyof typeof local.files): Promise<string> {
 	try {
-		return (await readFile(join(APP_DATA_DIR, name), "utf8")).trim();
+		return (await readFile(join(APP_DATA_DIR, local.files[name]), "utf8")).trim();
 	} catch {
 		return "";
 	}
 }
 
 /** The recent jobs the tray last published, readable after it has exited. */
-export async function readHistory(): Promise<Job[]> {
+async function readHistory(): Promise<Job[]> {
 	try {
-		const jobs: unknown = JSON.parse(await readPublished("history.json"));
+		const jobs: unknown = JSON.parse(await readPublished("history"));
 		return Array.isArray(jobs) ? jobs.filter(isJob) : [];
 	} catch {
 		return [];
 	}
 }
 
-/** Client for the tray's local API (background/api.py). Throws when the tray is not running. */
 export class TranscriberApi {
+	private starting: Promise<void> | null = null;
+
+	constructor(private readonly launchTray: () => Promise<void>) {}
+
+	async panelSnapshot(): Promise<PanelSnapshot> {
+		try {
+			return { kind: "live", state: await this.state() };
+		} catch (error) {
+			const problem = error instanceof ApiError && error.kind === "connection" ? "" :
+				error instanceof Error ? error.message : String(error);
+			return { kind: "offline", recent: await readHistory(), problem };
+		}
+	}
+
+	private async withTray<T>(action: () => Promise<T>): Promise<T> {
+		try {
+			return await action();
+		} catch (error) {
+			if (!(error instanceof ApiError && error.kind === "connection")) throw error;
+		}
+		this.starting ??= this.startTray().finally(() => { this.starting = null; });
+		await this.starting;
+		return action();
+	}
+
+	private async startTray() {
+		await this.launchTray();
+		const deadline = Date.now() + local.startTimeoutSeconds * 1000;
+		while (Date.now() < deadline) {
+			await new Promise(resolve => setTimeout(resolve, 1000));
+			try {
+				await this.state();
+				return;
+			} catch {
+				// The tray can publish the port or secret before its HTTP server is ready.
+			}
+		}
+		throw new Error("转录服务启动超时");
+	}
+
 	private async call(method: "GET" | "POST", route: string, body?: unknown): Promise<unknown> {
-		const [secret, port] = await Promise.all([readPublished("api_token"), readPublished("api_port")]);
-		if (!port) throw new ApiError("转录服务还没有启动过", "connection");
+		const [secret, recordedPort] = await Promise.all([readPublished("token"), readPublished("port")]);
+		const port = Number(recordedPort);
+		if (!Number.isInteger(port) || port < 1 || port > 65535) throw new ApiError("转录服务还没有启动过", "connection");
 		const data = body === undefined ? undefined : JSON.stringify(body);
 		const response = await new Promise<{ status: number; text: string }>((resolve, reject) => {
-			const req = request({ hostname: "127.0.0.1", port: Number(port), path: route, method,
+			const req = request({ hostname: local.address, port, path: route, method,
 				headers: { Authorization: `Bearer ${secret}`, "Content-Type": "application/json",
 					...(data === undefined ? {} : { "Content-Length": Buffer.byteLength(data) }) },
 			}, res => {
 				const chunks: string[] = [];
 				res.setEncoding("utf8");
 				res.on("data", (chunk: string) => chunks.push(chunk));
-				res.on("error", error => reject(new ApiError(error.message, "connection")));
+				res.on("error", error => reject(new ApiError(error.message, "response")));
 				res.on("end", () => resolve({ status: res.statusCode ?? 0, text: chunks.join("") }));
 			});
-			const timer = setTimeout(() => req.destroy(new ApiError("请求超时，请稍后刷新确认操作结果", "timeout")), 10000);
+			const timer = setTimeout(() => req.destroy(new ApiError("请求超时，请稍后刷新确认操作结果", "timeout")), local.requestTimeoutSeconds * 1000);
 			req.on("close", () => clearTimeout(timer));
-			req.on("error", error => reject(error instanceof ApiError ? error : new ApiError(error.message, "connection")));
+			req.on("error", error => {
+				if (error instanceof ApiError) return reject(error);
+				// Only a refused connection proves the tray never received the action.
+				const kind = "code" in error && error.code === "ECONNREFUSED" ? "connection" : "response";
+				reject(new ApiError(error.message, kind));
+			});
 			req.end(data);
 		});
 		let payload: unknown;
@@ -99,23 +146,32 @@ export class TranscriberApi {
 		return payload;
 	}
 
-	async state(): Promise<ServiceState> {
-		const state = await this.call("GET", "/api/state");
+	private async state(): Promise<ServiceState> {
+		const state = await this.call("GET", local.routes.state);
 		if (!isState(state)) throw new Error("转录服务返回了无效的任务状态");
 		return state;
 	}
-	async queue(paths: string[]): Promise<{ queued: string[] }> {
-		const result = await this.call("POST", "/api/jobs", { paths });
+	queue(paths: string[]): Promise<string[]> {
+		return this.submit(local.routes.jobs, { paths });
+	}
+
+	retry(jobId: string): Promise<string[]> {
+		return this.submit(`${local.routes.jobs}/${encodeURIComponent(jobId)}/retry`, {});
+	}
+
+	private async submit(route: string, body: object): Promise<string[]> {
+		const result = await this.withTray(() => this.call("POST", route, body));
 		if (!isRecord(result) || !Array.isArray(result.queued) || !result.queued.every(id => typeof id === "string")) {
 			throw new Error("转录服务返回了无效的排队结果");
 		}
-		return { queued: result.queued };
+		return result.queued;
 	}
-	retry = (jobId: string) => this.call("POST", `/api/jobs/${encodeURIComponent(jobId)}/retry`, {});
-	cancel = () => this.call("POST", "/api/cancel", {});
-	setToken = (token: string) => this.call("POST", "/api/token", { token });
+
+	cancel = () => this.call("POST", local.routes.cancel, {});
+	setToken = (token: string) => this.withTray(() => this.call("POST", local.routes.token, { token }));
+
 	async clearCache(): Promise<{ deleted_count: number; reclaimed_bytes: number }> {
-		const result = await this.call("POST", "/api/cache/clear", {});
+		const result = await this.withTray(() => this.call("POST", local.routes.clearCache, {}));
 		if (!isRecord(result) || typeof result.deleted_count !== "number" || typeof result.reclaimed_bytes !== "number") {
 			throw new Error("转录服务返回了无效的清理结果");
 		}

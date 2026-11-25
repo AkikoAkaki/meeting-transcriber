@@ -2,10 +2,11 @@ import { access } from "fs/promises";
 import { basename, extname } from "path";
 import { ItemView, Notice, WorkspaceLeaf, setIcon } from "obsidian";
 import media from "../../media_extensions.json";
-import { ApiError, readHistory, type Job, type ServiceState, type TranscriberApi } from "./api";
+import type { Job, PanelSnapshot } from "./api";
 
 interface TaskViewHost {
-	readonly api: Pick<TranscriberApi, "state" | "cancel">;
+	panelSnapshot(): Promise<PanelSnapshot>;
+	cancelActive(): Promise<void>;
 	readonly transcriptDir: string;
 	chooseFiles(): Promise<void>;
 	copyOrganizeCommand(jobId: string, path: string): Promise<boolean>;
@@ -14,7 +15,7 @@ interface TaskViewHost {
 	openPath(path: string): void;
 	openTranscript(path: string): Promise<void>;
 	queuePaths(paths: string[]): Promise<void>;
-	retryJob(jobId: string): Promise<unknown>;
+	retryJob(jobId: string): Promise<boolean>;
 }
 
 export const VIEW_TYPE = "meeting-transcriber-tasks";
@@ -160,22 +161,18 @@ export class TaskView extends ItemView {
 		this.refreshAgain = false;
 		this.refreshing = true;
 		const generation = this.generation;
-		let state: ServiceState | null = null;
-		let problem = "";
-		let jobs: Job[] = [];
-		let done = new Set<string>();
+		let snapshot: PanelSnapshot;
+		let jobs: Job[];
+		let done: Set<string>;
 		try {
-			try {
-				state = await this.plugin.api.state();
-				jobs = state.recent;
-			} catch (error) {
-				if (!(error instanceof ApiError && error.kind === "connection")) problem = (error as Error).message;
-				jobs = await readHistory();
-			}
+			snapshot = await this.plugin.panelSnapshot();
+			jobs = snapshot.kind === "live" ? snapshot.state.recent : snapshot.recent;
 			done = await organized(jobs);
 		} finally {
 			this.refreshing = false;
 		}
+		const state = snapshot.kind === "live" ? snapshot.state : null;
+		const problem = snapshot.kind === "offline" ? snapshot.problem : "";
 		if (!this.opened) return;
 		if (generation !== this.generation) { void this.refresh(); return; }
 		if (!this.isVisible()) return;
@@ -214,13 +211,12 @@ export class TaskView extends ItemView {
 		try {
 			ok = (await action()) !== false;
 		} catch (error) {
-			new Notice(`转录服务：${(error as Error).message}`);
+			new Notice(`转录服务：${error instanceof Error ? error.message : String(error)}`);
 		}
 		if (ok && item) await this.leave(item);
 		await this.refresh();
 	}
 
-	/** Fades the row and closes its gap, so the rows below slide up instead of jumping. */
 	private async leave(item: HTMLElement) {
 		item.addClass("mt-leave");
 		if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) { item.hide(); return; }
@@ -261,7 +257,7 @@ export class TaskView extends ItemView {
 			sub.createSpan({ cls: "mt-stage" });
 			sub.createSpan({ text: " · " });
 			sub.createSpan({ cls: "mt-pct mt-mono" });
-			iconButton(top, "square", "取消").onclick = () => this.act(() => this.plugin.api.cancel());
+			iconButton(top, "square", "取消").onclick = () => this.act(() => this.plugin.cancelActive());
 			card.createDiv({ cls: "mt-bar" }).createDiv({ cls: "mt-bar-fill" });
 			const stepRow = card.createDiv({ cls: "mt-steps" });
 			steps.forEach(step => stepRow.createSpan({ text: step }));
