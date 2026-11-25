@@ -56,6 +56,7 @@ def test_failed_conversion_cannot_publish_partial_audio(tmp_path, monkeypatch):
     with pytest.raises(TranscriptionError):
         convert_to_wav(source, output, Reporter())
     assert not output.exists()
+    assert not paths.partial_path(output).exists()
     assert source.read_bytes() == b"original audio"
 
 
