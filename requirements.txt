@@ -1,4 +1,6 @@
 faster-whisper>=1.0.0
+# faster-whisper 1.2.1 passes metadata_errors, which PyAV 19 removed.
+av==18.1.0
 onnx-asr>=0.12
 # Parakeet on CUDA 12. faster-whisper pulls in the CPU onnxruntime, which shares files
 # with this package; install.bat removes it and reinstalls this one.
