@@ -44,7 +44,7 @@ class TokenStore:
         return APP_DATA_DIR / "hf_token.txt"
 
     def get(self) -> str:
-        if self._cached_token is not None:
+        if self._cached_token:
             return self._cached_token
         value = ""
         try:

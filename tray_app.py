@@ -160,12 +160,9 @@ class TrayApp(QObject):
     def _handle_event(self, event: str, payload: dict) -> None:
         if event in _ICON_FOR_EVENT:
             self.tray.setIcon(_make_icon(_ICON_FOR_EVENT[event]))
-        job = self.service.get_job(payload["job_id"]) if payload.get("job_id") else None
-        name = Path((job or {}).get("source_path") or payload.get("path") or "").name
-        if event == "recording_ready":
-            path = payload["path"]
-            self._notify("发现新录屏", f"{name}\n点击开始转录", lambda: self.service.accept_recording(path))
-        elif event == "completed":
+        if event == "completed":
+            job = self.service.get_job(payload["job_id"]) if payload.get("job_id") else None
+            name = Path((job or {}).get("source_path") or payload.get("path") or "").name
             self._notify("转录完成", f"{name or payload.get('message', '')}\n点击打开任务面板", _open_panel)
         elif event == "failed":
             self._notify("转录失败", payload.get("error") or payload.get("message", ""), _open_panel,
