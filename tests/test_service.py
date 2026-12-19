@@ -53,7 +53,10 @@ def test_retry_keeps_settings_and_rejects_replaced_recording(svc, tmp_path):
     source.write_bytes(b"different recording at the same path")
     with pytest.raises(ValueError, match="changed"):
         svc.retry_job(original["job_id"])
-    assert svc.add_files([source])[0]["job_id"] != original["job_id"]
+    replacement = svc.add_files([source])[0]
+    assert replacement["job_id"] != original["job_id"]
+    set_job(svc, replacement["job_id"], status="completed")
+    assert svc.add_files([source])[0]["job_id"] != replacement["job_id"]
     source.unlink()
     with pytest.raises(FileNotFoundError):
         svc.retry_job(original["job_id"])

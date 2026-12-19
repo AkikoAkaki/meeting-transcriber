@@ -61,10 +61,12 @@ def test_failed_conversion_cannot_publish_partial_audio(tmp_path, monkeypatch):
 
 
 def test_merge_results_splits_words_when_speaker_changes_mid_segment():
-    whisper_segments = [_segment("Hello world yes", ("Hello", 0.0, 1.0), (" world", 1.1, 2.0), (" yes", 2.2, 3.0))]
+    whisper_segments = [_segment("Hello world yes Okay.", ("Hello", 0.0, 1.0), (" world", 1.1, 2.0), (" yes", 2.2, 3.0),
+                                 (" Okay.", 3.1, 4.0))]
     speaker_turns = [
         {"start": 0.0, "end": 2.1, "speaker": "SPEAKER_A"},
-        {"start": 2.1, "end": 4.0, "speaker": "SPEAKER_B"},
+        {"start": 2.1, "end": 3.0, "speaker": "SPEAKER_B"},
+        {"start": 3.1, "end": 4.0, "speaker": "SPEAKER_A"},
     ]
 
     result = transcript.merge_results(whisper_segments, speaker_turns)
@@ -72,6 +74,7 @@ def test_merge_results_splits_words_when_speaker_changes_mid_segment():
     assert [(item["speaker"], item["text"]) for item in result] == [
         ("SPEAKER_A", "Hello world"),
         ("SPEAKER_B", "yes"),
+        ("SPEAKER_A", "Okay."),
     ]
 
 
@@ -136,6 +139,7 @@ def test_cli_and_server_produce_identical_transcripts(tmp_path, monkeypatch):
     transcribe.main()
     output = _job_paths(source).output_md
     cli_text = output.read_text(encoding="utf-8")
+    assert not _job_paths(source).wav.exists() and source.is_file()
     output.unlink()
     monkeypatch.setattr(sys, "stdin", io.StringIO(_request(source, language="en").to_line() + "\n"))
     transcribe.run_server()
@@ -229,6 +233,7 @@ def test_diarization_failure_keeps_transcript_and_recognition_cache(tmp_path, mo
     assert job_paths.output_md.read_text(encoding="utf-8") == "Archived transcript"
     assert job_paths.whisper_json.is_file() == bool(token)
     assert not job_paths.diarize_json.exists()
+    assert job_paths.wav.exists() == bool(token)
 
 
 def test_out_of_memory_stage_releases_resident_models_then_retries(tmp_path, monkeypatch):

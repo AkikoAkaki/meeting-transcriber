@@ -6,7 +6,10 @@ import gc
 import os
 import sys
 import threading
+import time
 from pathlib import Path
+
+from pipeline.reporting import log
 
 
 _CUDA_DLL_HANDLES = []
@@ -75,7 +78,9 @@ class Resident:
         with self._lock:
             if self._entry is None or self._entry[0] != params:
                 self.release()
+                started = time.perf_counter()
                 self._entry = (params, self._load(*params))
+                log(f"Loaded {self._load.__module__}.{self._load.__name__} in {time.perf_counter() - started:.2f}s")
             return self._entry[1]
 
     def release(self) -> None:

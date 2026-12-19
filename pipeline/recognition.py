@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import sys
 import time
+from itertools import groupby, islice
 from typing import NamedTuple
 
 import appdata
@@ -31,8 +33,9 @@ _PARAKEET_LABEL = "Parakeet TDT 0.6B v3"
 _PARAKEET_REPO = "istupakov/parakeet-tdt-0.6b-v3-onnx"
 _PARAKEET_FILES = ("config.json", "vocab.txt", "nemo128.onnx", "encoder-model.onnx",
                    "encoder-model.onnx.data", "decoder_joint-model.onnx")
-# Parakeet attends over the whole clip, so speech is cut into spans of at most this length.
-_PARAKEET_MAX_SPAN_SEC = 25
+# Keep clips below Whisper’s 30-second limit and bound Parakeet attention memory.
+_MAX_SPAN_SEC = 25
+_WHISPER_BATCH = 4
 # Batch 16 was slower than 8 on an 8 GB card and nearly filled it.
 _PARAKEET_BATCH = 8
 # onnx-asr reports when each token starts; a word ends at most this long after its last token.
@@ -84,12 +87,12 @@ class Recognized(NamedTuple):
 class Recognition:
     """Which recognizer a job uses and everything that follows from that choice."""
 
-    def __init__(self, model_name: str, device: str, language: str | None, hotwords: str | None):
-        self.model_name = model_name
+    def __init__(self, model_name: str | None, device: str, language: str | None, hotwords: str | None):
+        self.model_name = model_name or config.WHISPER_MODEL
         self.device = device
         self.language = language
         self.hotwords = hotwords or ""
-        self.engine = self._choose_engine()
+        self.engine = "whisper" if model_name else self._choose_engine()
 
     def _choose_engine(self) -> str:
         """"whisper", "parakeet", or "detect" (identify the language from the audio first)."""
@@ -108,50 +111,86 @@ class Recognition:
         return _INITIAL_PROMPTS.get(self.language.lower()) if self.language else None
 
     def cache_params(self) -> dict:
-        params = dict(model=self.model_name, device=self.device, compute_type=_compute_type(self.device),
+        if self.engine == "parakeet":
+            return dict(version=3, recognizer=_PARAKEET_LABEL)
+        params = dict(version=3, model=self.model_name, device=self.device, compute_type=_compute_type(self.device),
                       language=self.language or "auto", hotwords=self.hotwords, word_timestamps=True,
                       initial_prompt=self._initial_prompt() or "")
-        if self.engine != "whisper":
+        if self.engine == "detect":
             params["recognizer"] = f"{self.engine}:{_PARAKEET_LABEL}:{_LANGUAGE_ID_MODEL}>={_ENGLISH_CONFIDENCE}"
         return params
 
     def preload(self) -> None:
         """Load what this job is certain to need. A detecting job waits to learn which recognizer it
         wants, to avoid retaining an unused Parakeet beside Whisper and diarization on the GPU."""
+        # A CUDA Whisper model created by the preload thread can crash on Windows at exit.
+        if sys.platform == "win32" and self.device == "cuda" and self.engine != "parakeet":
+            return
         if self.engine == "detect":
             _language_id.get(self.device)
         elif self.engine == "parakeet":
+            _whisper.release()
             _parakeet.get()
         else:
             _whisper.get(self.model_name, self.device)
 
     def run(self, audio: SharedAudio, report: Reporter) -> Recognized:
         engine = self.engine
+        spans = []
+        languages = {}
+        if self.device == "cuda":
+            from faster_whisper.vad import VadOptions, get_speech_timestamps
+
+            samples = audio.samples()
+            spans = get_speech_timestamps(samples, VadOptions(min_silence_duration_ms=_VAD_MIN_SILENCE_MS,
+                                                              max_speech_duration_s=_MAX_SPAN_SEC))
+            if not spans:
+                raise ValueError("No speech detected in audio")
         if engine == "detect":
-            language, probability = self._identify_language(audio)
-            engine = "parakeet" if language == "en" and probability >= _ENGLISH_CONFIDENCE else "whisper"
-            report.stage("transcribing", 0.0, f"Detected {language} ({probability:.0%}); recognizing with "
-                                              f"{_PARAKEET_LABEL if engine == 'parakeet' else 'Whisper'}")
+            detector = _language_id.get(self.device)
+            for i in sorted({0, len(spans) // 2, len(spans) - 1}):
+                span = spans[i]
+                lang, confidence, _ = detector.detect_language(samples[span["start"]:span["end"]])
+                languages[i] = (lang, confidence)
+            english = all(lang == "en" and prob >= _ENGLISH_CONFIDENCE for lang, prob in languages.values())
+            engine = "parakeet" if english else "whisper"
+            log(f"Language samples: {list(languages.values())}, using {engine}")
         if engine == "parakeet":
-            segments, duration = self._run_parakeet(audio, report)
+            _whisper.release()
+            segments, duration = self._run_parakeet(audio, report, spans)
             label = _PARAKEET_LABEL
         else:
-            segments, duration = self._run_whisper(audio, report)
+            _parakeet.release()
+            segments, duration = self._run_whisper(audio, report, spans, languages)
             label = self.whisper_label
         if not segments:
             raise ValueError("No speech detected in audio")
         return Recognized(segments, duration, label)
 
-    def _identify_language(self, audio: SharedAudio) -> tuple[str, float]:
-        """Language of the first speech in the recording, from up to three 30 s windows."""
-        from faster_whisper.vad import VadOptions
+    def _batches(self, model, samples, spans, languages):
+        from faster_whisper import BatchedInferencePipeline
 
-        language, probability, _ = _language_id.get(self.device).detect_language(
-            audio.samples()[:300 * SAMPLE_RATE], vad_filter=True,
-            vad_parameters=VadOptions(min_silence_duration_ms=_VAD_MIN_SILENCE_MS), language_detection_segments=3)
-        return language, probability
+        def language(i):
+            if self.language:
+                return self.language
+            if i in languages:
+                return languages[i][0]
+            span = spans[i]
+            detector = _language_id.get(self.device) if languages else model
+            return detector.detect_language(samples[span["start"]:span["end"]])[0]
 
-    def _run_whisper(self, audio: SharedAudio, report: Reporter) -> tuple[list[dict], float | None]:
+        # A shared tokenizer misaligns Chinese words when the first clip is English.
+        for lang, group in groupby(range(len(spans)), key=language):
+            while batch := list(islice(group, _WHISPER_BATCH)):
+                clips = [dict(start=spans[i]["start"] / SAMPLE_RATE, end=spans[i]["end"] / SAMPLE_RATE)
+                         for i in batch]
+                segments, _ = BatchedInferencePipeline(model=model).transcribe(
+                    samples, language=lang, clip_timestamps=clips, batch_size=_WHISPER_BATCH,
+                    word_timestamps=True, without_timestamps=False, beam_size=5,
+                    hotwords=self.hotwords or None, initial_prompt=_INITIAL_PROMPTS.get(lang))
+                yield from segments
+
+    def _run_whisper(self, audio: SharedAudio, report: Reporter, spans, languages) -> tuple[list[dict], float | None]:
         report.stage("loading_whisper", 0.0,
                      f"Loading Whisper {self.model_name} on {self.device} ({_compute_type(self.device)})")
         try:
@@ -162,18 +201,16 @@ class Recognition:
 
         report.stage("transcribing", 0.0, f"Transcribing [{self.language or 'auto-detect'}]")
         segments = []
-        seg_iter, info = model.transcribe(
-            audio.samples(),
-            language=self.language,
-            word_timestamps=True,
-            beam_size=5,
-            vad_filter=True,
-            vad_parameters=dict(min_silence_duration_ms=_VAD_MIN_SILENCE_MS),
-            hotwords=self.hotwords or None,
-            initial_prompt=self._initial_prompt(),
-        )
-
-        duration = info.duration
+        samples = audio.samples()
+        if len(spans) > 1:
+            seg_iter = self._batches(model, samples, spans, languages)
+            duration = len(samples) / SAMPLE_RATE
+        else:
+            seg_iter, info = model.transcribe(
+                samples, language=self.language, word_timestamps=True, beam_size=5, vad_filter=True,
+                vad_parameters=dict(min_silence_duration_ms=_VAD_MIN_SILENCE_MS),
+                hotwords=self.hotwords or None, initial_prompt=self._initial_prompt())
+            duration = info.duration
         last_progress = -1.0
         last_progress_emit = 0.0
         for s in seg_iter:
@@ -195,13 +232,10 @@ class Recognition:
             if len(segments) % 20 == 0:
                 log(f"      ... {len(segments)} segments, up to {format_time(s.end)}")
 
-        report.stage("transcribing", 1.0, f"Transcribed {len(segments)} segments; detected {info.language} "
-                                          f"({info.language_probability:.0%})")
+        report.stage("transcribing", 1.0, f"Transcribed {len(segments)} segments")
         return segments, duration
 
-    def _run_parakeet(self, audio: SharedAudio, report: Reporter) -> tuple[list[dict], float]:
-        from faster_whisper.vad import VadOptions, get_speech_timestamps
-
+    def _run_parakeet(self, audio: SharedAudio, report: Reporter, spans) -> tuple[list[dict], float]:
         report.stage("loading_whisper", 0.0, f"Loading {_PARAKEET_LABEL}")
         try:
             model = _parakeet.get()
@@ -210,9 +244,6 @@ class Recognition:
 
         samples = audio.samples()
         report.stage("transcribing", 0.0, f"Transcribing [en] with {_PARAKEET_LABEL}")
-        # Whisper's VAD settings; onnx-asr's own VAD splitting garbled whole passages of a lecture.
-        spans = get_speech_timestamps(samples, VadOptions(min_silence_duration_ms=_VAD_MIN_SILENCE_MS,
-                                                          max_speech_duration_s=_PARAKEET_MAX_SPAN_SEC))
         order = sorted(range(len(spans)), key=lambda i: spans[i]["end"] - spans[i]["start"])
         results = [None] * len(spans)
         total = sum(span["end"] - span["start"] for span in spans) or 1

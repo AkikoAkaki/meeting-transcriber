@@ -72,7 +72,7 @@ def parse_event(line: str) -> dict | None:
 
 @dataclass(frozen=True)
 class JobOptions:
-    model: str = config.WHISPER_MODEL
+    model: str | None = None
     device: str = config.DEVICE
     language: str | None = config.LANGUAGE
     max_speakers: int | None = None
@@ -82,7 +82,7 @@ class JobOptions:
     title: str = ""
 
     def __post_init__(self) -> None:
-        if self.model not in config.SUPPORTED_MODELS:
+        if self.model is not None and self.model not in config.SUPPORTED_MODELS:
             raise ValueError(f"Unsupported model: {self.model} "
                              f"(expected one of: {', '.join(config.SUPPORTED_MODELS)})")
         if self.device not in DEVICES:

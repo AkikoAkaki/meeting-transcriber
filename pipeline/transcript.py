@@ -66,22 +66,15 @@ def _join_blocks(run: dict, item: dict) -> str:
 
 
 def _coalesce_short_speaker_runs(segments: list[dict]) -> list[dict]:
-    """Suppress only high-confidence, short diarization flicker.
-
-    A short block takes its neighbours' speaker when every neighbour it has
-    names the same known speaker. An unknown block needs one such neighbour;
-    a known block needs two and at most four non-space characters of text.
-    Real speaker switches are preserved.
-    """
+    """Only infer missing labels. A short answer can be a real speaker change."""
     work = [dict(segment) for segment in segments]
     for index, segment in enumerate(work):
-        if segment["end"] - segment["start"] > _MAX_FLICKER_SECONDS:
+        if segment["speaker"] != UNKNOWN_SPEAKER or segment["end"] - segment["start"] > _MAX_FLICKER_SECONDS:
             continue
         sides = [work[i]["speaker"] for i in (index - 1, index + 1) if 0 <= i < len(work)]
         if len(set(sides)) != 1 or sides[0] == UNKNOWN_SPEAKER:
             continue
-        if segment["speaker"] == UNKNOWN_SPEAKER or (len(sides) == 2 and len("".join(segment["text"].split())) <= 4):
-            segment["speaker"] = sides[0]
+        segment["speaker"] = sides[0]
     return _merge_runs(work, _join_blocks)
 
 

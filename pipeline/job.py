@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import threading
+import time
 from pathlib import Path
 from typing import Callable
 
@@ -35,6 +36,7 @@ def run_job(request: JobRequest, report: Reporter) -> None:
 
 
 def _transcribe(input_path: Path, paths: JobPaths, options: JobOptions, token: str, report: Reporter) -> None:
+    started = time.perf_counter()
     device = resolve_device(options.device)
     diarize = options.mode != "transcribe"
     recognition = Recognition(options.model, device, options.language, options.hotwords)
@@ -51,11 +53,14 @@ def _transcribe(input_path: Path, paths: JobPaths, options: JobOptions, token: s
     if need_speakers and not token:
         raise TranscriptionError("Speaker diarization requires a HuggingFace token. Save one from the tray or "
                                  f"plugin and accept the terms at https://hf.co/{PIPELINE_ID}.")
+    created_wav = not paths.wav.exists()
     if need_recognition or need_speakers:
         loaders = ([recognition.preload] if need_recognition else []) + (
             [lambda: preload_speakers(token, device)] if need_speakers else [])
         _preload(loaders)
+        conversion = time.perf_counter()
         convert_to_wav(input_path, paths.wav, report)
+        log(f"Audio preparation: {time.perf_counter() - conversion:.2f}s")
     audio = SharedAudio(paths.wav)
     parallel = device == "cuda" and need_recognition and need_speakers
 
@@ -98,6 +103,12 @@ def _transcribe(input_path: Path, paths: JobPaths, options: JobOptions, token: s
                                 options.language, title=options.title,
                                 model_label=recognized.get("model_label") or recognition.whisper_label)
     write_atomic(paths.output_md, content)
+    if created_wav and options.mode == "full" and (need_recognition or need_speakers):
+        try:
+            paths.wav.unlink(missing_ok=True)
+        except OSError as exc:
+            log(f"[WARN] Could not remove temporary WAV: {exc}")
+    log(f"Finished {total_sec:.1f}s audio on {device} in {time.perf_counter() - started:.2f}s")
     report.completed(str(paths.output_md), f"✓ Done → {paths.output_md}")
 
 
@@ -125,7 +136,9 @@ def _run_stages(stages: dict[str, Callable[[], dict]], parallel: bool, on_waitin
 
     def run(name):
         try:
+            started = time.perf_counter()
             results[name] = stages[name]()
+            log(f"{name}: {time.perf_counter() - started:.2f}s")
         except Exception as exc:
             errors[name] = exc
 

@@ -114,17 +114,20 @@ class JobStore:
                  "output_path": "", "error": "", "updated_at": stamp, "started_at": "", "finished_at": "",
                  "retry_count": 0, "options_json": json.dumps(asdict(options), ensure_ascii=False)}
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute("SELECT * FROM jobs WHERE source_key = ?", (source.key,)).fetchone()
+            if existing and existing["status"] in _ACTIVE:
+                return None
+            if not existing or existing["status"] == JobStatus.COMPLETED:
+                fresh.update(job_id=datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6],
+                             created_at=stamp)
             if existing:
-                if existing["status"] in _ACTIVE:
-                    return None
                 row = {**dict(existing), **fresh}
                 conn.execute(f"UPDATE jobs SET {', '.join(f'{key} = ?' for key in fresh)} WHERE job_id = ?",
-                             (*fresh.values(), row["job_id"]))
+                             (*fresh.values(), existing["job_id"]))
                 return row
-            row = {"job_id": datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6],
-                   "source_path": source.path, "source_key": source.key, "source_size": source.size,
-                   "source_mtime_ns": source.mtime_ns, "created_at": stamp, **fresh}
+            row = {"source_path": source.path, "source_key": source.key, "source_size": source.size,
+                   "source_mtime_ns": source.mtime_ns, **fresh}
             try:
                 conn.execute(f"INSERT INTO jobs ({','.join(row)}) VALUES ({','.join('?' * len(row))})",
                              tuple(row.values()))
